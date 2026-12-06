@@ -11,6 +11,7 @@ import pandas as pd
 from alphalab import ResultStore
 from alphalab.dataio import MissingDataError
 from alphalab.execution.ledger import RESERVE, allocation_state, sleeve_id
+from alphalab.execution.risk_guard import evaluate
 from alphalab.execution.settlement import (
     RULES,
     fingerprint,
@@ -18,6 +19,7 @@ from alphalab.execution.settlement import (
     quote_order,
     target_plan,
 )
+from apps.api.services import paper_risk_service as risk
 from apps.api.services.data_service import _engine
 
 
@@ -238,6 +240,17 @@ def run_paper(
             account["market_value"] = sum(p["quantity"] * marks[p["symbol"]] for p in positions)
             account["equity"] = account["cash"] + account["market_value"]
             account["total_return"] = account["equity"] / account["initial_cash"] - 1
+            snapshot, policy = risk._build_snapshot(
+                store,
+                account_id=account_id,
+                engine=_engine(profile),
+                account=account,
+                positions=positions,
+                prices=marks,
+                price_date=date,
+                strategy_id=source["project_id"],
+            )
+            account["status"] = snapshot.status
             gross, maximum = sum(targets.values()), max(targets.values(), default=0)
             checks = [
                 {"name": name, "passed": passed, "detail": detail}
@@ -254,19 +267,45 @@ def run_paper(
                 )
             ]
             blocked = next((c["name"] for c in checks if not c["passed"]), None)
-            if manual:
-                plan = _manual_plan(manual, book, quotes, used, bought_today, blocked)
-            else:
-                plan = target_plan(
-                    targets,
-                    quotes,
-                    book["cash"],
-                    book["holdings"],
-                    marks,
-                    used=used,
-                    bought_today=bought_today,
-                    blocked=blocked,
-                )
+
+            def make_plan(blocked):
+                if manual:
+                    return _manual_plan(manual, book, quotes, used, bought_today, blocked)
+                else:
+                    return target_plan(
+                        targets,
+                        quotes,
+                        book["cash"],
+                        book["holdings"],
+                        marks,
+                        used=used,
+                        bought_today=bought_today,
+                        blocked=blocked,
+                    )
+
+            plan = make_plan(blocked)
+            door = (
+                "manual_order"
+                if manual
+                else "rebalance_execute"
+                if execute
+                else "rebalance_preview"
+            )
+            executable = [
+                {
+                    **o,
+                    "quantity": o["fill_quantity"],
+                    "cash_cost": o["total_cost"],
+                    "submitted_quantity": manual["quantity"] if manual else o["fill_quantity"],
+                }
+                for o in plan["orders"]
+                if o["fill_quantity"]
+            ]
+            verdict = evaluate(policy, snapshot, executable, door=door, allow_empty=True)
+            risk._persist_pause(store, policy, snapshot)
+            if not verdict.allowed:
+                blocked = verdict.blocking[0].rule
+                plan = make_plan(blocked)
             orders = plan["orders"]
             comparisons = []
             for capital in capital_levels:
@@ -294,12 +333,34 @@ def run_paper(
                     market_hash,
                     RULES,
                     weight_limit,
+                    verdict.preview_id,
                     blocked,
                 ]
             )
             if execute and preview_id and preview_id != token:
-                raise PermissionError("account, data or rules changed; refresh preview")
+                raise risk.StalePreviewError(
+                    {
+                        "message": "Preview is out of date; refresh preview",
+                        "changes": [
+                            "The current account, market, signal or policy differs from the approved preview."
+                        ],
+                        "preview_id": preview_id,
+                    }
+                )
+            revision = store.paper_account_revision(account_id)
+            recorded = risk._record_evaluation(
+                store,
+                verdict,
+                door=door,
+                orders=plan["orders"],
+                strategy_id=source["project_id"],
+                signal_id=signal["id"] if signal else None,
+                preview_id=token,
+            )
             report = {
+                **verdict.as_dict(),
+                **recorded,
+                "account_revision": revision,
                 **plan,
                 **source,
                 "signal_id": signal["id"] if signal else None,
@@ -324,7 +385,7 @@ def run_paper(
                     "gross_limit": 1.0,
                 },
                 "signal_date": signal["signal_date"] if signal else None,
-                "checks": checks,
+                "checks": checks + list(verdict.checks),
                 "risk_status": "blocked" if blocked else "ready",
                 "allowed": not blocked,
                 "preview_id": token,
@@ -349,6 +410,15 @@ def run_paper(
                 signal_id=report["signal_id"],
                 nav_date=date,
                 sleeve=sleeve,
+                risk_evaluation_id=recorded["evaluation_id"],
+                claim={
+                    "preview_id": token,
+                    "revision_sha256": revision,
+                    "policy_id": policy.policy_id,
+                    "policy_version": policy.version,
+                }
+                if not manual and verdict.allowed
+                else None,
             )
             if booked["fill_ids"] and sleeve not in books:
                 conn.execute(

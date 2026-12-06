@@ -7,6 +7,16 @@ import re
 from contextlib import closing
 
 from alphalab import ResultStore
+from apps.api.services.paper_risk_service import (
+    RiskBlockedError,
+    StalePreviewError,
+    _blocked_detail_from_preview,
+    list_paper_risk_evaluations,
+    paper_risk_analysis,
+    paper_risk_policy,
+    publish_paper_risk_policy,
+    resume_paper_risk,
+)
 from apps.api.services.paper_service import run_paper, session_quotes
 
 _EXECUTION_COUNTER_FIELDS = (
@@ -335,9 +345,10 @@ def build_backtest_summary(record: dict) -> dict:
         "research_invalid_reasons": research_invalid_reasons,
         "research_assessment": _public_event_value(assessment),
         "execution_reliable": execution_reliable,
-        "execution_invalid_reasons": list(record.get(
-            "execution_invalid_reasons", diagnostics.get("execution_invalid_reasons")
-        ) or []),
+        "execution_invalid_reasons": list(
+            record.get("execution_invalid_reasons", diagnostics.get("execution_invalid_reasons"))
+            or []
+        ),
         "execution_fidelity": _public_event_value(execution_fidelity),
         **execution_summary,
     }
@@ -380,7 +391,9 @@ def get_backtest_event_page(
     }
 
 
-def list_backtests(limit: int = 20, project_id: str | None = None, include_id: str | None = None) -> list[dict]:
+def list_backtests(
+    limit: int = 20, project_id: str | None = None, include_id: str | None = None
+) -> list[dict]:
     store = ResultStore()
     try:
         frame = store.list_backtests(limit=limit, project_id=project_id, include_id=include_id)
@@ -441,7 +454,10 @@ def preview_paper_rebalance(**request) -> dict:
 
 
 def execute_paper_rebalance(**request) -> dict:
-    return run_paper(execute=True, **request)
+    report = run_paper(execute=True, **request)
+    if report.get("blocking"):
+        raise RiskBlockedError(_blocked_detail_from_preview(report))
+    return report
 
 
 def create_paper_order(
@@ -463,9 +479,25 @@ def create_paper_order(
         confirm=True,
         execute=True,
     )
+    if report.get("blocking"):
+        raise RiskBlockedError(_blocked_detail_from_preview(report))
     order = report["orders"][0]
     return {
         **order,
+        "risk": {
+            k: report[k]
+            for k in (
+                "allowed",
+                "projected",
+                "policy",
+                "warnings",
+                "info",
+                "checks",
+                "evaluation_id",
+                "snapshot_id",
+            )
+            if k in report
+        },
         "id": report["order_ids"][0],
         "account_id": account_id,
         "request_key": report["request_key"],
@@ -477,6 +509,13 @@ def create_paper_order(
 
 
 __all__ = [
+    "RiskBlockedError",
+    "StalePreviewError",
+    "paper_risk_policy",
+    "publish_paper_risk_policy",
+    "list_paper_risk_evaluations",
+    "resume_paper_risk",
+    "paper_risk_analysis",
     "build_backtest_summary",
     "create_paper_order",
     "execute_paper_rebalance",
